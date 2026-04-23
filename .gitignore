@@ -1,0 +1,23 @@
+# ビルド成果物
+sshuttle bar.app/
+sshuttle_bar
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Xcode
+*.xcodeproj/
+*.xcworkspace/
+DerivedData/
+*.moved-aside
+*.pbxuser
+*.mode1v3
+*.mode2v3
+*.perspectivev3
+*.xccheckout
+*.xcscmblueprint
+
+# 一時ファイル
+/tmp/sshuttle_*
