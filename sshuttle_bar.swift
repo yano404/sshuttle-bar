@@ -24,7 +24,7 @@ struct Config: Codable {
 }
 
 func loadConfig() -> Config {
-    let configPath = NSString(string: "~/.config/sshuttle-menu/config.json").expandingTildeInPath
+    let configPath = NSString(string: "~/.config/sshuttle-bar/config.json").expandingTildeInPath
     let configURL = URL(fileURLWithPath: configPath)
 
     let defaultConfig = Config(hosts: [
@@ -66,7 +66,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Logging
 
     func log(_ message: String) {
-        let logPath = "/tmp/sshuttle_menu.log"
+        let logPath = "/tmp/sshuttle_bar.log"
         let line = "\(Date()): \(message)\n"
         if let data = line.data(using: .utf8) {
             if FileManager.default.fileExists(atPath: logPath) {
@@ -340,7 +340,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Misc
 
     @objc func openConfig() {
-        let path = NSString(string: "~/.config/sshuttle-menu/config.json").expandingTildeInPath
+        let path = NSString(string: "~/.config/sshuttle-bar/config.json").expandingTildeInPath
         NSWorkspace.shared.open(URL(fileURLWithPath: path))
     }
 
