@@ -203,12 +203,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     func buildMenu() {
         let menu = NSMenu()
 
-        let statusMenuItem = NSMenuItem(
-            title: currentHostName.map { "● 接続中: \($0)" } ?? "● 未接続",
-            action: nil,
-            keyEquivalent: ""
-        )
+        let statusMenuItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
         statusMenuItem.isEnabled = false
+        let combined = NSMutableAttributedString()
+        if let name = currentHostName {
+            combined.append(NSAttributedString(string: "● ", attributes: [.foregroundColor: NSColor.systemGreen]))
+            combined.append(NSAttributedString(string: "接続中: \(name)"))
+        } else {
+            combined.append(NSAttributedString(string: "● ", attributes: [.foregroundColor: NSColor.systemGray]))
+            combined.append(NSAttributedString(string: "未接続"))
+        }
+        statusMenuItem.attributedTitle = combined
         menu.addItem(statusMenuItem)
         menu.addItem(.separator())
 
