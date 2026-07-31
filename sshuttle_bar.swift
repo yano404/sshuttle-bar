@@ -84,56 +84,16 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Setup
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // 設定ダイアログより先にメニューバー項目を作る（ダイアログ中も見えるように）
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        statusItem.autosaveName = "sshuttle-bar-status-item"
-        statusItem.isVisible = true
-        updateIcon(connected: false)
-
         config = loadConfig()
         setupAskpassScript()
+
+        // Regular 起動後に Accessory へ切り替え（Dock 非表示）。LSUIElement は使わない
+        NSApp.setActivationPolicy(.accessory)
+
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        statusItem.isVisible = true
+        updateIcon(connected: false)
         buildMenu()
-        log("メニューバー項目を表示: visible=\(statusItem.isVisible)")
-
-        // macOS 26 (Tahoe) は「メニューバーに表示を許可」が無いとアイコンが消える
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-            self?.checkMenuBarVisibility()
-        }
-    }
-
-    /// Tahoe のメニューバー許可リストに阻まれていないか確認する
-    func checkMenuBarVisibility() {
-        guard let button = statusItem.button else { return }
-        // 許可されていないと window.screen が nil のまま（見た目は非表示）
-        let blocked = statusItem.isVisible && button.window != nil && button.window?.screen == nil
-        let frame = button.window?.frame ?? .zero
-        log("メニューバー診断: visible=\(statusItem.isVisible) screen=\(button.window?.screen != nil) frame=\(frame)")
-        guard blocked || frame.origin.y < 0 else { return }
-
-        let alert = NSAlert()
-        alert.messageText = "メニューバーにアイコンが表示できません"
-        alert.informativeText = """
-        macOS の設定でこのアプリの表示がオフになっている可能性があります。
-
-        「システム設定 → メニューバー」を開き、\
-        「メニューバーに表示を許可」で sshuttle bar をオンにしてください。
-        """
-        alert.addButton(withTitle: "メニューバー設定を開く")
-        alert.addButton(withTitle: "閉じる")
-        if alert.runModal() == .alertFirstButtonReturn {
-            openMenuBarSettings()
-        }
-    }
-
-    func openMenuBarSettings() {
-        let urls = [
-            "x-apple.systempreferences:com.apple.MenuBarSettings",
-            "x-apple.systempreferences:com.apple.ControlCenter-Settings.extension",
-            "x-apple.systempreferences:com.apple.ControlCenterSettings"
-        ]
-        for s in urls {
-            if let url = URL(string: s), NSWorkspace.shared.open(url) { return }
-        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -168,8 +128,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         return String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    // sudo -A 用ASKPASSスクリプトを生成
-    // pam_tid.so が有効ならTouch ID、失敗時はパスワードダイアログにフォールバック
+    // sudo -A 用ASKPASSスクリプトを生成（Touch ID 失敗時のフォールバック）
     // アプリ起動中は常に残す（切断時に消すと再接続で sudo が失敗する）
     @discardableResult
     func setupAskpassScript() -> Bool {
@@ -188,11 +147,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             try script.write(toFile: scriptPath, atomically: true, encoding: .utf8)
             try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptPath)
             guard FileManager.default.isExecutableFile(atPath: scriptPath) else {
-                log("ASKPASS作成失敗: 実行権限を設定できません \(scriptPath)")
+                log("ASKPASS作成失敗: \(scriptPath)")
                 return false
             }
             askpassScriptPath = scriptPath
-            log("ASKPASS作成: \(scriptPath)")
             return true
         } catch {
             log("ASKPASS作成エラー: \(error)")
@@ -206,6 +164,44 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             try? FileManager.default.removeItem(atPath: path)
             askpassScriptPath = nil
         }
+    }
+
+    /// pam_tid で Touch ID 認証し、sudo の認証キャッシュを通す。
+    /// メニューバーアプリから直接 `sudo -A` すると指紋 UI が出ずパスワードに落ちるため、
+    /// 先に PTY 付きで `sudo -v` する。
+    func authenticateViaTouchID() -> Bool {
+        // 既に sudo キャッシュが有効なら何もしない
+        let cached = Process()
+        cached.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
+        cached.arguments = ["-n", "true"]
+        cached.standardInput = FileHandle.nullDevice
+        cached.standardOutput = FileHandle.nullDevice
+        cached.standardError = FileHandle.nullDevice
+        try? cached.run()
+        cached.waitUntilExit()
+        if cached.terminationStatus == 0 { return true }
+
+        NSApp.setActivationPolicy(.regular)
+        NSApp.activate(ignoringOtherApps: true)
+
+        let task = Process()
+        // script で疑似端末を付け、pam_tid が Touch ID ダイアログを出せるようにする
+        task.executableURL = URL(fileURLWithPath: "/usr/bin/script")
+        task.arguments = ["-q", "/dev/null", "/usr/bin/sudo", "-v"]
+        task.standardInput = FileHandle.nullDevice
+        do {
+            try task.run()
+            task.waitUntilExit()
+        } catch {
+            log("Touch ID認証起動エラー: \(error)")
+            NSApp.setActivationPolicy(.accessory)
+            return false
+        }
+
+        NSApp.setActivationPolicy(.accessory)
+        let ok = task.terminationStatus == 0
+        if !ok { log("Touch ID認証失敗 (status=\(task.terminationStatus))") }
+        return ok
     }
 
     // MARK: - SSH Config
@@ -252,21 +248,20 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         return cmd
     }
 
-
+    // MARK: - Menu
 
     func updateIcon(connected: Bool) {
         guard let button = statusItem.button else { return }
         let symbolName = connected ? "link" : "link.badge.plus"
         if let base = NSImage(systemSymbolName: symbolName, accessibilityDescription: "sshuttle"),
-           let image = base.withSymbolConfiguration(.init(pointSize: 16, weight: .medium)) {
-            image.isTemplate = true  // メニューバーの明暗テーマに自動対応
+           let image = base.withSymbolConfiguration(.init(pointSize: 14, weight: .medium)) {
+            image.isTemplate = true
             button.image = image
             button.imagePosition = .imageOnly
             button.title = ""
         } else {
-            // フォールバック（SF Symbol が使えない環境）
             button.image = nil
-            button.title = connected ? "S●" : "S"
+            button.title = connected ? "🔗" : "🔗+"
         }
         button.toolTip = connected ? "sshuttle: 接続中" : "sshuttle bar"
         statusItem.isVisible = true
@@ -327,8 +322,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         let useTouchID = (host.auth ?? "touchid") == "touchid"
         log("接続開始: \(host.name) [auth: \(useTouchID ? "touchid" : "password")]")
-        log("sshuttle: \(sshuttlePath)")
-        log("ssh config: \(tempSshConfigPath ?? "nil")")
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
@@ -336,13 +329,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         env["PATH"] = "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
         if useTouchID {
-            // Touch ID: sudo -A + ASKPASS (pam_tid.so が有効ならTouch ID優先)
-            guard setupAskpassScript(), let askpass = askpassScriptPath else {
-                showAlert(title: "接続エラー", message: "sudo用ASKPASSスクリプトを作成できませんでした。")
-                return
+            // 先に Touch ID で sudo -v（キャッシュ）。失敗時のみパスワード ASKPASS にフォールバック
+            if authenticateViaTouchID() {
+                process.arguments = [sshuttlePath] + sshuttleArgs
+            } else {
+                guard setupAskpassScript(), let askpass = askpassScriptPath else {
+                    showAlert(title: "接続エラー", message: "sudo認証に失敗しました。")
+                    return
+                }
+                process.arguments = ["-A", sshuttlePath] + sshuttleArgs
+                env["SUDO_ASKPASS"] = askpass
             }
-            process.arguments = ["-A", sshuttlePath] + sshuttleArgs
-            env["SUDO_ASKPASS"] = askpass
         } else {
             // パスワード: osascriptダイアログ → sudo -S
             guard let password = askPasswordDialog(for: host.name) else { return }
@@ -375,7 +372,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             updateIcon(connected: true)
             buildMenu()
 
-            // 起動後1秒待って即終了していないか確認
+            // 起動後しばらく待って即終了していないか確認
             DispatchQueue.global().asyncAfter(deadline: .now() + 1.5) { [weak self] in
                 guard let self = self else { return }
                 if !process.isRunning {
@@ -451,7 +448,7 @@ extension NSMenuItem {
 // MARK: - Main
 
 let app = NSApplication.shared
-app.setActivationPolicy(.accessory)
+app.setActivationPolicy(.regular)
 let delegate = AppDelegate()
 app.delegate = delegate
 app.run()
