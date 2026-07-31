@@ -91,6 +91,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         buildMenu()
     }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        terminateProcess()
+        removeAskpassScript()
+    }
+
     // パスワードダイアログ（password認証用）
     func askPasswordDialog(for hostName: String) -> String? {
         let script = """
@@ -120,17 +125,42 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     // sudo -A 用ASKPASSスクリプトを生成
     // pam_tid.so が有効ならTouch ID、失敗時はパスワードダイアログにフォールバック
-    func setupAskpassScript() {
+    // アプリ起動中は常に残す（切断時に消すと再接続で sudo が失敗する）
+    @discardableResult
+    func setupAskpassScript() -> Bool {
         let scriptPath = "/tmp/sshuttle_askpass_\(ProcessInfo.processInfo.processIdentifier).sh"
+        if let existing = askpassScriptPath,
+           FileManager.default.isExecutableFile(atPath: existing) {
+            return true
+        }
         let script = """
         #!/bin/bash
         /usr/bin/osascript \
           -e 'Tell application "System Events" to display dialog "sshuttle: sudo認証が必要です" with title "sshuttle" with hidden answer default answer "" buttons {"キャンセル", "OK"} default button "OK"' \
           -e 'text returned of result' 2>/dev/null
         """
-        try? script.write(toFile: scriptPath, atomically: true, encoding: .utf8)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptPath)
-        askpassScriptPath = scriptPath
+        do {
+            try script.write(toFile: scriptPath, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptPath)
+            guard FileManager.default.isExecutableFile(atPath: scriptPath) else {
+                log("ASKPASS作成失敗: 実行権限を設定できません \(scriptPath)")
+                return false
+            }
+            askpassScriptPath = scriptPath
+            log("ASKPASS作成: \(scriptPath)")
+            return true
+        } catch {
+            log("ASKPASS作成エラー: \(error)")
+            askpassScriptPath = nil
+            return false
+        }
+    }
+
+    func removeAskpassScript() {
+        if let path = askpassScriptPath {
+            try? FileManager.default.removeItem(atPath: path)
+            askpassScriptPath = nil
+        }
     }
 
     // MARK: - SSH Config
@@ -158,10 +188,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        let tmpPath = "/tmp/sshuttle_ssh_config_\(ProcessInfo.processInfo.processIdentifier)"
+        let tmpPath = "/tmp/sshuttle_ssh_config_\(ProcessInfo.processInfo.processIdentifier)_\(UUID().uuidString.prefix(8))"
         let tmpContent = filteredLines.joined(separator: "\n")
         try? tmpContent.write(toFile: tmpPath, atomically: true, encoding: .utf8)
         try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: tmpPath)
+        // 再接続時の非同期cleanupで新ファイルを消さないよう、旧configだけ先に片付ける
+        if let oldPath = tempSshConfigPath, oldPath != tmpPath {
+            try? FileManager.default.removeItem(atPath: oldPath)
+        }
         tempSshConfigPath = tmpPath
 
         // ユーザーのknown_hostsをsudo実行時にも参照させる
@@ -173,18 +207,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         return cmd
     }
 
-    func cleanupTempFiles() {
-        if let path = tempSshConfigPath {
-            try? FileManager.default.removeItem(atPath: path)
-            tempSshConfigPath = nil
-        }
-        if let path = askpassScriptPath {
-            try? FileManager.default.removeItem(atPath: path)
-            askpassScriptPath = nil
-        }
-    }
 
-    // MARK: - Menu
 
     func updateIcon(connected: Bool) {
         guard let button = statusItem.button else { return }
@@ -265,10 +288,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         if useTouchID {
             // Touch ID: sudo -A + ASKPASS (pam_tid.so が有効ならTouch ID優先)
-            process.arguments = ["-A", sshuttlePath] + sshuttleArgs
-            if let askpass = askpassScriptPath {
-                env["SUDO_ASKPASS"] = askpass
+            guard setupAskpassScript(), let askpass = askpassScriptPath else {
+                showAlert(title: "接続エラー", message: "sudo用ASKPASSスクリプトを作成できませんでした。")
+                return
             }
+            process.arguments = ["-A", sshuttlePath] + sshuttleArgs
+            env["SUDO_ASKPASS"] = askpass
         } else {
             // パスワード: osascriptダイアログ → sudo -S
             guard let password = askPasswordDialog(for: host.name) else { return }
@@ -332,12 +357,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     func terminateProcess() {
         guard let process = sshuttleProcess else { return }
         sshuttleProcess = nil
+        // 切断時点のパスをキャプチャ（再接続で新configが作られても旧ファイルだけ消す）
+        let configPath = tempSshConfigPath
+        tempSshConfigPath = nil
         // バックグラウンドで終了を待つ（メインスレッドをブロックしない）
-        DispatchQueue.global().async { [weak self] in
+        DispatchQueue.global().async {
             process.terminate()
             process.waitUntilExit()
-            DispatchQueue.main.async {
-                self?.cleanupTempFiles()
+            if let path = configPath {
+                try? FileManager.default.removeItem(atPath: path)
             }
         }
     }
