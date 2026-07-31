@@ -84,11 +84,56 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Setup
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // 設定ダイアログより先にメニューバー項目を作る（ダイアログ中も見えるように）
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        statusItem.autosaveName = "sshuttle-bar-status-item"
+        statusItem.isVisible = true
+        updateIcon(connected: false)
+
         config = loadConfig()
         setupAskpassScript()
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        updateIcon(connected: false)
         buildMenu()
+        log("メニューバー項目を表示: visible=\(statusItem.isVisible)")
+
+        // macOS 26 (Tahoe) は「メニューバーに表示を許可」が無いとアイコンが消える
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            self?.checkMenuBarVisibility()
+        }
+    }
+
+    /// Tahoe のメニューバー許可リストに阻まれていないか確認する
+    func checkMenuBarVisibility() {
+        guard let button = statusItem.button else { return }
+        // 許可されていないと window.screen が nil のまま（見た目は非表示）
+        let blocked = statusItem.isVisible && button.window != nil && button.window?.screen == nil
+        let frame = button.window?.frame ?? .zero
+        log("メニューバー診断: visible=\(statusItem.isVisible) screen=\(button.window?.screen != nil) frame=\(frame)")
+        guard blocked || frame.origin.y < 0 else { return }
+
+        let alert = NSAlert()
+        alert.messageText = "メニューバーにアイコンが表示できません"
+        alert.informativeText = """
+        macOS の設定でこのアプリの表示がオフになっている可能性があります。
+
+        「システム設定 → メニューバー」を開き、\
+        「メニューバーに表示を許可」で sshuttle bar をオンにしてください。
+        """
+        alert.addButton(withTitle: "メニューバー設定を開く")
+        alert.addButton(withTitle: "閉じる")
+        if alert.runModal() == .alertFirstButtonReturn {
+            openMenuBarSettings()
+        }
+    }
+
+    func openMenuBarSettings() {
+        let urls = [
+            "x-apple.systempreferences:com.apple.MenuBarSettings",
+            "x-apple.systempreferences:com.apple.ControlCenter-Settings.extension",
+            "x-apple.systempreferences:com.apple.ControlCenterSettings"
+        ]
+        for s in urls {
+            if let url = URL(string: s), NSWorkspace.shared.open(url) { return }
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -212,15 +257,19 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     func updateIcon(connected: Bool) {
         guard let button = statusItem.button else { return }
         let symbolName = connected ? "link" : "link.badge.plus"
-        if let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil) {
+        if let base = NSImage(systemSymbolName: symbolName, accessibilityDescription: "sshuttle"),
+           let image = base.withSymbolConfiguration(.init(pointSize: 16, weight: .medium)) {
             image.isTemplate = true  // メニューバーの明暗テーマに自動対応
             button.image = image
+            button.imagePosition = .imageOnly
             button.title = ""
         } else {
-            // フォールバック（CLTのみ環境など）
+            // フォールバック（SF Symbol が使えない環境）
             button.image = nil
-            button.title = connected ? "🔗" : "🔗+"
+            button.title = connected ? "S●" : "S"
         }
+        button.toolTip = connected ? "sshuttle: 接続中" : "sshuttle bar"
+        statusItem.isVisible = true
     }
 
     func buildMenu() {
